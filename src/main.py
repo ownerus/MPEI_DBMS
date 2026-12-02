@@ -3,7 +3,7 @@ import sqlite3
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QEvent
-from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence
+from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QPalette
 from PyQt6.QtSql import QSqlDatabase, QSqlTableModel
 from PyQt6.QtWidgets import (
     QApplication,
@@ -204,7 +204,6 @@ class MainWindow(QMainWindow):
         self.act_clear_filter.triggered.connect(self._on_clear_filter)
 
         self.act_about = QAction("О программе", self)
-        self.act_about.setShortcut(QKeySequence.StandardKey.HelpContents)
         self.act_about.triggered.connect(self._show_about)
 
         self.addActions([
@@ -263,7 +262,9 @@ class MainWindow(QMainWindow):
         # 5. Меню "Справка"
         menu_help = menubar.addMenu("Справка")
         act_guide = menu_help.addAction("Руководство пользователя")
-        act_guide.setShortcut("F1")
+        shortcuts = QKeySequence.keyBindings(QKeySequence.StandardKey.HelpContents)
+        f1 = QKeySequence("F1")
+        act_guide.setShortcuts([f1, *(key for key in shortcuts if key != f1)])
         act_guide.triggered.connect(self._show_user_guide)
         menu_help.addSeparator()
         menu_help.addAction(self.act_about)
@@ -996,27 +997,34 @@ class MainWindow(QMainWindow):
         browser.setOpenExternalLinks(False)
         browser.setStyleSheet("""
             QTextBrowser {
-                background-color: #1e1e24;
-                color: #e2e8f0;
-                border: 1px solid #3f3f46;
+                background-color: white;
+                color: black;
+                border: 1px solid #aaa;
                 border-radius: 6px;
                 padding: 10px;
             }
         """)
+        viewport = browser.viewport()
+        palette = viewport.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor("white"))
+        palette.setColor(QPalette.ColorRole.Window, QColor("white"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("black"))
+        viewport.setPalette(palette)
+        viewport.setAutoFillBackground(True)
+        viewport.setStyleSheet("background-color: white; color: black;")
         browser.setHtml("""
         <style>
-            body { font-family: 'Segoe UI', -apple-system, sans-serif; font-size: 13px; line-height: 1.5; color: #e2e8f0; background-color: #1e1e24; }
-            h2 { color: #63b3ed; border-bottom: 2px solid #3182ce; padding-bottom: 4px; margin-top: 14px; font-size: 16px; }
-            h3 { color: #90cdf4; margin-top: 14px; margin-bottom: 6px; font-size: 14px; }
+            body { font-family: 'Segoe UI', sans-serif; font-size: 13px; line-height: 1.5; color: #000; background-color: #fff; }
+            h2 { margin-top: 14px; font-size: 16px; }
+            h3 { margin-top: 14px; margin-bottom: 6px; font-size: 14px; }
             table { border-collapse: collapse; width: 100%; margin: 8px 0; }
-            th, td { border: 1px solid #4a5568; padding: 6px 10px; text-align: left; }
-            th { background-color: #2d3748; color: #63b3ed; font-weight: bold; }
-            td { background-color: #232730; color: #e2e8f0; }
-            code { background-color: #2d3748; color: #f6ad55; padding: 2px 6px; border: 1px solid #4a5568; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; font-weight: bold; }
-            b { color: #ffffff; }
+            th, td { border: 1px solid #aaa; padding: 6px 10px; text-align: left; color: #000; background-color: #fff; }
+            th { font-weight: bold; }
+            code { font-family: Consolas, monospace; font-size: 12px; }
             ul { margin-top: 4px; margin-bottom: 8px; padding-left: 20px; }
-            li { margin-bottom: 4px; color: #cbd5e0; }
+            li { margin-bottom: 4px; }
         </style>
+        <body>
         <h2>Руководство пользователя АРМ «Сопровождение конкурсов на соискание грантов»</h2>
         <p>Автоматизированное рабочее место предназначено для учета, анализа и финансового сопровождения конкурсов грантов (Вариант 7, НИУ «МЭИ»).</p>
 
@@ -1058,11 +1066,12 @@ class MainWindow(QMainWindow):
         <h3>5. Выпуск распоряжения о финансировании (ЛР №4)</h3>
         <ul>
             <li><b>Выбор квартала:</b> укажите целевой период выплат (1, 2, 3 или 4 квартал).</li>
-            <li><b>Задание объема транша:</b> введите необходимую сумму в рублях <i>ИЛИ</i> процент от годового плана. Поля взаимосвязаны и пересчитываются на лету.</li>
-            <li><b>Расчет:</b> по нажатию <b>«Рассчитать»</b> алгоритм пропорционально распределяет средства между вузами-получателями с поправкой на дискретность до копеек и формирует сводную ведомость.</li>
+            <li><b>Задание объема транша:</b> введите сумму в целых рублях <i>или</i> процент от плана. Режим задает последнее измененное поле; второе служит подсказкой.</li>
+            <li><b>Расчет:</b> фиксированная сумма распределяется целиком по планам проектов. Оставшиеся после округления вниз рубли получают проекты с наибольшими дробными остатками. В режиме процента выплаты по каждому проекту округляются до рубля отдельно.</li>
             <li><b>Сохранение проекта распоряжения:</b> кнопка <b>«Сохранить документ...»</b> позволяет выгрузить проект ведомости до ее утверждения.</li>
             <li><b>Утверждение распоряжения:</b> кнопка <b>«Утвердить финансирование»</b> фиксирует выплаты в базе данных SQLite в рамках единой транзакции и автоматически синхронизирует агрегаты конкурсов.</li>
         </ul>
+        </body>
         """)
         layout.addWidget(browser)
 

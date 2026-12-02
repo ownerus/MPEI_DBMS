@@ -6,6 +6,7 @@
 """
 
 import sqlite3
+from fractions import Fraction
 from pathlib import Path
 from datetime import datetime
 
@@ -79,7 +80,7 @@ def get_finance_summary(db_path: Path = None) -> dict:
     }
 
 
-def calculate_tranche_distribution(percent: float, db_path: Path = None) -> dict:
+def calculate_tranche_distribution(percent: float = None, db_path: Path = None, *, amount: int = None) -> dict:
     """
     Расчет пропорционального распределения транша по проектам НИР
     и формирование проекта ведомости выплат по вузам.
@@ -100,21 +101,33 @@ def calculate_tranche_distribution(percent: float, db_path: Path = None) -> dict
             v.city
         FROM gr_proj p
         LEFT JOIN vuz v ON p.codvuz = v.codvuz
-        ORDER BY p.codvuz, p.codkon, p.codproj
+        ORDER BY p.codvuz, p.codkon, p.codproj, p.id
     """
     projects = cur.execute(sql).fetchall()
     conn.close()
 
     total_plan = sum(p[4] for p in projects)
-    pct_fraction = percent / 100.0
+    if amount is not None:
+        weights = [Fraction(str(p[4])) for p in projects]
+        plan = sum(weights)
+        if not isinstance(amount, int) or not 0 < amount <= plan or any(w < 0 for w in weights):
+            raise ValueError("Укажите целую сумму от 1 рубля до суммарного плана; планы не должны быть отрицательными.")
+        # Largest remainders; equal remainders follow the explicit SQL ordering.
+        shares = [divmod(amount * weight, plan) for weight in weights]
+        payments = [whole for whole, _ in shares]
+        remainder_order = sorted(range(len(shares)), key=lambda i: -shares[i][1])
+        for i in remainder_order[:amount - sum(payments)]:
+            payments[i] += 1
+        percent = float(Fraction(amount * 100, 1) / plan)
+    else:
+        pct_fraction = percent / 100.0
+        payments = [int(round(p[4] * pct_fraction)) for p in projects]
 
     project_tranches = []
     vuz_map = {}
 
-    for p in projects:
+    for p, p_tranche in zip(projects, payments):
         p_id, codkon, codproj, codvuz, plan_fin, vuz_short, city = p
-        # Округление до целого рубля по каждому проекту
-        p_tranche = int(round(plan_fin * pct_fraction))
         project_tranches.append((p_id, p_tranche))
 
         vuz_key = codvuz
@@ -137,6 +150,7 @@ def calculate_tranche_distribution(percent: float, db_path: Path = None) -> dict
 
     return {
         "percent": percent,
+        "requested_amount": amount,
         "total_plan": total_plan,
         "total_distributed": total_distributed,
         "total_proj_count": total_proj_count,
@@ -308,6 +322,9 @@ class FinanceWidget(QWidget):
         # Двусторонняя связь полей «Сумма» <-> «Процент»
         self.edit_sum.textEdited.connect(self._on_sum_edited)
         self.spin_pct.valueChanged.connect(self._on_percent_changed)
+        self.spin_pct.lineEdit().textEdited.connect(self._select_percent)
+        self.spin_pct.editingFinished.connect(self._finish_percent_edit)
+        self.combo_quarter.currentIndexChanged.connect(self._invalidate_calculation)
         self.btn_calculate.clicked.connect(self._on_calculate)
         self.btn_cancel.clicked.connect(self._on_cancel)
 
@@ -355,8 +372,7 @@ class FinanceWidget(QWidget):
 
         main_layout.addLayout(layout_bottom)
 
-        # Первичная синхронизация поля суммы по 25%
-        self._sync_sum_from_percent(self.spin_pct.value())
+        self._amount_mode = False
 
     def refresh_summary(self):
         """Обновление информационного блока исходного состояния."""
@@ -380,7 +396,7 @@ class FinanceWidget(QWidget):
             self.edit_sum.setText("")
             self.edit_sum.blockSignals(False)
             return
-        total_plan = getattr(self, "current_summary", {}).get("total_plan", 201270000)
+        total_plan = self.current_summary["total_plan"]
         target_sum = int(round(total_plan * (pct / 100.0)))
         self.edit_sum.blockSignals(True)
         self.edit_sum.setText(str(target_sum))
@@ -388,52 +404,51 @@ class FinanceWidget(QWidget):
 
     def _on_percent_changed(self, val: float):
         """Пользователь изменил процент."""
+        self._select_percent()
         self._sync_sum_from_percent(val)
+
+    def _select_percent(self):
+        self._amount_mode = False
+        self._invalidate_calculation()
+
+    def _finish_percent_edit(self):
+        if not self._amount_mode:
+            self._sync_sum_from_percent(self.spin_pct.value())
+
+    def _invalidate_calculation(self):
+        self.calculated_data = None
+        self.table_ved.setRowCount(0)
+        self.btn_save_doc.setEnabled(False)
+        self.btn_approve.setEnabled(False)
+
+    def _read_amount(self):
+        text = "".join(self.edit_sum.text().split())
+        return int(text) if text.isdecimal() and len(text) <= 19 else 0
 
     def _on_sum_edited(self, text: str):
         """Пользователь ввел сумму вручную."""
-        clean_text = "".join(ch for ch in text if ch.isdigit())
-        if not clean_text or int(clean_text) <= 0:
-            self.spin_pct.blockSignals(True)
-            self.spin_pct.setValue(0.0)
-            self.spin_pct.blockSignals(False)
-            return
-        total_plan = getattr(self, "current_summary", {}).get("total_plan", 201270000)
-        if total_plan <= 0:
-            return
-
-        val = int(clean_text)
-        pct = (val / total_plan) * 100.0
-        pct = max(0.0, min(100.0, pct))
-
+        self._amount_mode = True
+        self._invalidate_calculation()
+        total_plan = self.current_summary["total_plan"]
+        pct = self._read_amount() * 100 / total_plan if total_plan > 0 else 0
         self.spin_pct.blockSignals(True)
         self.spin_pct.setValue(pct)
         self.spin_pct.blockSignals(False)
 
     def _on_calculate(self):
         """Выполнение расчета распределения средств."""
-        pct = self.spin_pct.value()
-        if pct <= 0.0:
-            clean_text = "".join(ch for ch in self.edit_sum.text() if ch.isdigit())
-            if clean_text and int(clean_text) > 0:
-                total_plan = getattr(self, "current_summary", {}).get("total_plan", 201270000)
-                if total_plan > 0:
-                    pct = (int(clean_text) / total_plan) * 100.0
-                    self.spin_pct.blockSignals(True)
-                    self.spin_pct.setValue(pct)
-                    self.spin_pct.blockSignals(False)
-            if pct <= 0.0:
-                QMessageBox.warning(
-                    self,
-                    "Параметры не заданы",
-                    "Пожалуйста, укажите сумму или процент финансирования от плана перед расчетом."
-                )
-                return
-
-        quarter = self.combo_quarter.currentIndex() + 1
-
-        calc = calculate_tranche_distribution(pct, DB_PATH)
-        calc["quarter"] = quarter
+        self._invalidate_calculation()
+        try:
+            if self._amount_mode:
+                calc = calculate_tranche_distribution(db_path=DB_PATH, amount=self._read_amount())
+            elif self.spin_pct.value() > 0:
+                calc = calculate_tranche_distribution(self.spin_pct.value(), DB_PATH)
+            else:
+                raise ValueError("Укажите положительную сумму или процент финансирования.")
+        except ValueError as error:
+            QMessageBox.warning(self, "Некорректные параметры", str(error))
+            return
+        calc["quarter"] = self.combo_quarter.currentIndex() + 1
         self.calculated_data = calc
 
         self._render_vedomost(calc)
@@ -509,8 +524,8 @@ class FinanceWidget(QWidget):
 
     def _on_cancel(self):
         """Сброс параметров и очистка ведомости."""
-        self.calculated_data = None
-        self.table_ved.setRowCount(0)
+        self._invalidate_calculation()
+        self._amount_mode = False
         self.edit_sum.blockSignals(True)
         self.edit_sum.clear()
         self.edit_sum.blockSignals(False)
@@ -519,8 +534,12 @@ class FinanceWidget(QWidget):
         self.spin_pct.blockSignals(False)
         self.combo_quarter.setCurrentIndex(0)
 
-        self.btn_save_doc.setEnabled(False)
-        self.btn_approve.setEnabled(False)
+    @staticmethod
+    def _describe_volume(calc):
+        amount = calc["requested_amount"]
+        if amount is not None:
+            return f"{amount:,} руб. (фиксированная сумма)".replace(",", " ")
+        return f"{calc['percent']:.2f}% от плана"
 
     def _build_document_report_data(self) -> dict:
         """Подготовка структуры данных отчета для экспорта."""
@@ -529,7 +548,6 @@ class FinanceWidget(QWidget):
 
         calc = self.calculated_data
         quarter = calc["quarter"]
-        pct = calc["percent"]
 
         headers = [
             "№ п/п",
@@ -561,7 +579,7 @@ class FinanceWidget(QWidget):
         ]
 
         return {
-            "title": f"Распоряжение о финансировании проектов НИР по грантам ({quarter}-й квартал, {pct:.2f}% от плана)",
+            "title": f"Распоряжение о финансировании проектов НИР по грантам ({quarter}-й квартал, {self._describe_volume(calc)})",
             "headers": headers,
             "rows": rows,
             "totals": totals,
@@ -591,7 +609,7 @@ class FinanceWidget(QWidget):
             return
 
         try:
-            filter_desc = f"Параметры: Квартал {q}, выделенный объем {self.calculated_data['percent']:.2f}% ({self.calculated_data['total_distributed']:,} руб.)"
+            filter_desc = f"Параметры: Квартал {q}, выделенный объем {self._describe_volume(self.calculated_data)}"
             export_report_to_file(file_path, rep_data, filter_desc)
             QMessageBox.information(
                 self,
@@ -603,13 +621,12 @@ class FinanceWidget(QWidget):
 
     def _on_approve(self):
         """Утверждение распоряжения и проведение выплат в базе данных."""
-        if not self.calculated_data:
+        if not self.calculated_data or not self.btn_approve.isEnabled():
             return
 
         calc = self.calculated_data
         q = calc["quarter"]
         total_dist = calc["total_distributed"]
-        pct = calc["percent"]
 
         # Запрос подтверждения у оператора с русскими кнопками «Да» и «Нет»
         msg_box = QMessageBox(self)
@@ -617,10 +634,10 @@ class FinanceWidget(QWidget):
         msg_box.setText("Вы действительно хотите утвердить распоряжение о финансировании проектов НИР?")
         msg_box.setInformativeText(
             f"• Квартал: {q}-й квартал\n"
-            f"• Процент от плана: {pct:.2f}%\n"
-            f"• Сумма транша: {total_dist:,} руб.\n"
+            f"• Заданный объем: {self._describe_volume(calc)}\n"
+            f"• Сумма транша: {total_dist:,} руб.\n".replace(",", " ") +
             f"• Число проектов: {calc['total_proj_count']}\n\n"
-            "После утверждения средства будут зафиксированы в базе данных SQLite.".replace(",", " ")
+            "После утверждения средства будут зафиксированы в базе данных SQLite."
         )
         msg_box.setIcon(QMessageBox.Icon.Question)
         btn_yes = msg_box.addButton("Да", QMessageBox.ButtonRole.YesRole)
